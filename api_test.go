@@ -587,3 +587,210 @@ func TestProjectionDistinctAndGroupBy(t *testing.T) {
 		t.Fatalf("unexpected aggregate value: %+v", groups[0].Aggregates)
 	}
 }
+
+func TestPatchOperations(t *testing.T) {
+	db := godb.OpenMemory(godb.WithSchemaEnforcement(true))
+	defer func() { _ = db.Close() }()
+
+	if err := db.SetSchema("users", godb.Schema{
+		Fields: map[string]godb.FieldRule{
+			"profile": {
+				Types: []godb.ValueType{godb.TypeObject},
+			},
+			"tags": {
+				Types: []godb.ValueType{godb.TypeArray},
+			},
+			"score": {
+				Types: []godb.ValueType{godb.TypeNumber},
+			},
+		},
+		AllowUnknown: true,
+	}); err != nil {
+		t.Fatalf("set schema failed: %v", err)
+	}
+
+	users := db.Table("users")
+	id := testutil.MustInsert(t, users, godb.Document{
+		"profile": map[string]any{"name": "Ada"},
+		"tags":    []any{"math"},
+		"score":   10,
+	})
+
+	patch := godb.NewPatch().
+		Set("profile.city", "Shanghai").
+		Append("tags", "logic").
+		Increment("score", 5).
+		Merge("profile", map[string]any{"lang": "go"})
+
+	if err := users.PatchByID(id, patch); err != nil {
+		t.Fatalf("patch by id failed: %v", err)
+	}
+
+	record, ok := users.GetByID(id)
+	if !ok {
+		t.Fatal("expected record")
+	}
+	profile := map[string]any(record.Doc["profile"].(godb.Document))
+	if profile["city"] != "Shanghai" || profile["lang"] != "go" {
+		t.Fatalf("unexpected profile after patch: %+v", profile)
+	}
+	if record.Doc["score"] != float64(15) {
+		t.Fatalf("unexpected score after patch: %+v", record.Doc)
+	}
+
+	tags := record.Doc["tags"].([]any)
+	if !reflect.DeepEqual(tags, []any{"math", "logic"}) {
+		t.Fatalf("unexpected tags after patch: %+v", tags)
+	}
+
+	err := users.PatchByID(id, godb.NewPatch().Append("profile.name", "bad"))
+	if !errors.Is(err, godb.ErrPathConflict) {
+		t.Fatalf("expected path conflict, got %v", err)
+	}
+}
+
+func TestBatchPatchAndDiff(t *testing.T) {
+	db := godb.OpenMemory()
+	defer func() { _ = db.Close() }()
+
+	ids, err := db.InsertMany([]godb.Document{
+		{"name": "Ada", "score": 10, "tags": []any{"math"}},
+		{"name": "Grace", "score": 20, "tags": []any{"logic"}},
+	})
+	if err != nil {
+		t.Fatalf("insert many failed: %v", err)
+	}
+
+	batch := godb.NewBatch().
+		Patch(godb.NewPatch().Increment("score", 3), godb.Where("score").Gte(10)).
+		PatchByID(ids[0], godb.NewPatch().Append("tags", "history"))
+
+	result, err := db.ApplyBatch(batch)
+	if err != nil {
+		t.Fatalf("apply batch failed: %v", err)
+	}
+	if len(result.Steps) != 2 {
+		t.Fatalf("unexpected batch result: %+v", result)
+	}
+
+	record, ok := db.GetByID(ids[0])
+	if !ok {
+		t.Fatal("missing record")
+	}
+	if record.Doc["score"] != float64(13) {
+		t.Fatalf("unexpected patched score: %+v", record.Doc)
+	}
+
+	diff := godb.DiffDocuments(
+		godb.Document{"name": "Ada", "score": 10},
+		record.Doc,
+		godb.DiffOptions{},
+	)
+	if diff.Equal || len(diff.Changes) == 0 {
+		t.Fatalf("expected document diff, got %+v", diff)
+	}
+
+	snapshot := &godb.Snapshot{
+		Tables: map[string]godb.TableSnapshot{
+			"_default": {
+				NextID: 3,
+				Records: map[string]map[string]any{
+					"1": {"name": "Ada", "score": 10, "tags": []any{"math"}},
+					"2": {"name": "Grace", "score": 20, "tags": []any{"logic"}},
+				},
+			},
+		},
+	}
+	snapshotDiff, err := db.DiffSnapshot(snapshot, godb.DiffOptions{})
+	if err != nil {
+		t.Fatalf("diff snapshot failed: %v", err)
+	}
+	if snapshotDiff.Equal {
+		t.Fatalf("expected snapshot diff, got %+v", snapshotDiff)
+	}
+
+	text := godb.FormatSnapshotDiff(snapshotDiff)
+	if !strings.Contains(text, "~ table _default") {
+		t.Fatalf("unexpected formatted diff: %s", text)
+	}
+}
+
+func TestExplainAndRun(t *testing.T) {
+	db := godb.OpenMemory(godb.WithQueryCache(true))
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.InsertMany([]godb.Document{
+		{"name": "Ada", "age": 36, "active": true},
+		{"name": "Grace", "age": 85, "active": true},
+		{"name": "Linus", "age": 54, "active": false},
+	}); err != nil {
+		t.Fatalf("insert many failed: %v", err)
+	}
+
+	plan := db.Explain(
+		godb.And(
+			godb.Where("active").Eq(true),
+			godb.Where("age").Gte(30),
+		),
+		godb.SearchOptions{
+			OrderBy:  []godb.SortField{{Path: "age", Desc: true}},
+			Limit:    2,
+			UseCache: true,
+		},
+	)
+
+	if plan.PredicateCount == 0 || !plan.HasSort || !plan.HasWindow || !plan.CanUseCache {
+		t.Fatalf("unexpected plan: %+v", plan)
+	}
+
+	explained := db.ExplainAndRun(
+		godb.Where("active").Eq(true),
+		godb.SearchOptions{
+			OrderBy: []godb.SortField{{Path: "age"}},
+			Limit:   5,
+		},
+	)
+
+	if explained.Stats.Returned != 2 {
+		t.Fatalf("unexpected explain stats: %+v", explained.Stats)
+	}
+	if len(explained.Preview) != 2 {
+		t.Fatalf("unexpected preview: %+v", explained.Preview)
+	}
+
+	report := godb.BuildPlanReport(plan)
+	if report.Summary == "" || len(report.Plan.Predicates) != 0 && len(report.PredicateMap) == 0 {
+		t.Fatalf("unexpected plan report: %+v", report)
+	}
+
+	text := godb.FormatPlan(plan)
+	if !strings.Contains(text, "estimated_access") {
+		t.Fatalf("unexpected plan text: %s", text)
+	}
+}
+
+func TestSchemaDiff(t *testing.T) {
+	left := godb.Schema{
+		AllowUnknown: false,
+		Fields: map[string]godb.FieldRule{
+			"name": {Required: true, Types: []godb.ValueType{godb.TypeString}},
+			"age":  {Types: []godb.ValueType{godb.TypeNumber}},
+		},
+	}
+	right := godb.Schema{
+		AllowUnknown: true,
+		Fields: map[string]godb.FieldRule{
+			"name":  {Required: true, Types: []godb.ValueType{godb.TypeString}},
+			"email": {Types: []godb.ValueType{godb.TypeString}},
+		},
+	}
+
+	diff := godb.DiffSchemas(left, right)
+	if diff.Equal {
+		t.Fatalf("expected schema diff, got %+v", diff)
+	}
+	text := godb.FormatSchemaDiff(diff)
+	if !strings.Contains(text, "allow_unknown") || !strings.Contains(text, "+ field email") {
+		t.Fatalf("unexpected schema diff text: %s", text)
+	}
+}

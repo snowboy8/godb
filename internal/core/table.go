@@ -216,6 +216,57 @@ func (t *Table) Update(set Set, q query.Query) ([]DocID, error) {
 	return ids, nil
 }
 
+func (t *Table) Patch(patch Patch, q query.Query) ([]DocID, error) {
+	if t.err != nil {
+		return nil, t.err
+	}
+	if q.Err() != nil {
+		return nil, badQueryError(q.Err())
+	}
+
+	compiled, err := compilePatch(patch)
+	if err != nil {
+		return nil, err
+	}
+
+	t.db.mu.Lock()
+	defer t.db.mu.Unlock()
+
+	table, err := t.db.tableForWriteLocked(t.name)
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]DocID, 0)
+	changed := false
+	for _, id := range sortedIDs(table.Records) {
+		doc := table.Records[id]
+		if !q.Match(map[string]any(doc)) {
+			continue
+		}
+		next, mutated, err := applyCompiledPatch(doc, compiled)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+		if !mutated {
+			continue
+		}
+		next, _, err = t.db.prepareDocumentLocked(t.name, next, doc, true)
+		if err != nil {
+			return nil, err
+		}
+		table.Records[id] = next
+		changed = true
+	}
+
+	if changed {
+		t.db.cache.Clear()
+		t.db.dirty = true
+	}
+	return ids, nil
+}
+
 func (t *Table) UpdateByID(id DocID, set Set) error {
 	if t.err != nil {
 		return t.err
@@ -243,6 +294,48 @@ func (t *Table) UpdateByID(id DocID, set Set) error {
 		t.db.cache.Clear()
 		t.db.dirty = true
 	}
+	return nil
+}
+
+func (t *Table) PatchByID(id DocID, patch Patch) error {
+	if t.err != nil {
+		return t.err
+	}
+
+	compiled, err := compilePatch(patch)
+	if err != nil {
+		return err
+	}
+
+	t.db.mu.Lock()
+	defer t.db.mu.Unlock()
+
+	table, err := t.db.tableForWriteLocked(t.name)
+	if err != nil {
+		return err
+	}
+
+	doc, ok := table.Records[id]
+	if !ok {
+		return ErrNotFound
+	}
+
+	next, mutated, err := applyCompiledPatch(doc, compiled)
+	if err != nil {
+		return err
+	}
+	if !mutated {
+		return nil
+	}
+
+	next, _, err = t.db.prepareDocumentLocked(t.name, next, doc, true)
+	if err != nil {
+		return err
+	}
+
+	table.Records[id] = next
+	t.db.cache.Clear()
+	t.db.dirty = true
 	return nil
 }
 

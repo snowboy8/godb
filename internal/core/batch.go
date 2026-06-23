@@ -31,6 +31,7 @@ type batchOperation struct {
 	doc   Document
 	docs  []Document
 	set   Set
+	patch Patch
 	query query.Query
 	id    DocID
 }
@@ -42,6 +43,8 @@ const (
 	batchInsertMany batchKind = "insert_many"
 	batchUpdate     batchKind = "update"
 	batchUpdateByID batchKind = "update_by_id"
+	batchPatch      batchKind = "patch"
+	batchPatchByID  batchKind = "patch_by_id"
 	batchUpsert     batchKind = "upsert"
 	batchRemove     batchKind = "remove"
 	batchRemoveByID batchKind = "remove_by_id"
@@ -89,6 +92,22 @@ func (b *Batch) UpdateByID(id DocID, set Set) *Batch {
 
 func (b *Batch) UpdateByIDIn(table string, id DocID, set Set) *Batch {
 	return b.append(batchOperation{kind: batchUpdateByID, table: table, id: id, set: set})
+}
+
+func (b *Batch) Patch(patch Patch, q query.Query) *Batch {
+	return b.PatchIn(DefaultTableName, patch, q)
+}
+
+func (b *Batch) PatchIn(table string, patch Patch, q query.Query) *Batch {
+	return b.append(batchOperation{kind: batchPatch, table: table, patch: append(Patch(nil), patch...), query: q})
+}
+
+func (b *Batch) PatchByID(id DocID, patch Patch) *Batch {
+	return b.PatchByIDIn(DefaultTableName, id, patch)
+}
+
+func (b *Batch) PatchByIDIn(table string, id DocID, patch Patch) *Batch {
+	return b.append(batchOperation{kind: batchPatchByID, table: table, id: id, patch: append(Patch(nil), patch...)})
 }
 
 func (b *Batch) Upsert(doc Document, q query.Query) *Batch {
@@ -165,11 +184,18 @@ func (b *Batch) normalize() ([]batchOperation, error) {
 			}
 		case batchUpdate, batchUpdateByID:
 			next.set = cloneSet(op.set)
+		case batchPatch, batchPatchByID:
+			next.patch = append(Patch(nil), op.patch...)
 		}
 
-		if op.kind == batchUpdate || op.kind == batchUpsert || op.kind == batchRemove {
+		if op.kind == batchUpdate || op.kind == batchUpsert || op.kind == batchRemove || op.kind == batchPatch {
 			if op.query.Err() != nil {
 				return nil, badQueryError(op.query.Err())
+			}
+		}
+		if op.kind == batchPatch || op.kind == batchPatchByID {
+			if _, err := compilePatch(op.patch); err != nil {
+				return nil, err
 			}
 		}
 
@@ -296,6 +322,60 @@ func (db *DB) applyBatchOperationLocked(tables map[string]*tableData, index int,
 		step.Affected = 1
 		if documentsEqual(doc, next) {
 			return step, false, nil
+		}
+		table.Records[op.id] = next
+		return step, true, nil
+
+	case batchPatch:
+		compiled, err := compilePatch(op.patch)
+		if err != nil {
+			return BatchStepResult{}, false, err
+		}
+		mutated := false
+		for _, id := range sortedIDs(table.Records) {
+			doc := table.Records[id]
+			if !op.query.Match(map[string]any(doc)) {
+				continue
+			}
+			next, changed, err := applyCompiledPatch(doc, compiled)
+			if err != nil {
+				return BatchStepResult{}, false, err
+			}
+			step.IDs = append(step.IDs, id)
+			if !changed {
+				continue
+			}
+			next, _, err = db.prepareDocumentLocked(op.table, next, doc, true)
+			if err != nil {
+				return BatchStepResult{}, false, err
+			}
+			table.Records[id] = next
+			mutated = true
+		}
+		step.Affected = len(step.IDs)
+		return step, mutated, nil
+
+	case batchPatchByID:
+		compiled, err := compilePatch(op.patch)
+		if err != nil {
+			return BatchStepResult{}, false, err
+		}
+		doc, ok := table.Records[op.id]
+		if !ok {
+			return BatchStepResult{}, false, ErrNotFound
+		}
+		next, changed, err := applyCompiledPatch(doc, compiled)
+		if err != nil {
+			return BatchStepResult{}, false, err
+		}
+		step.IDs = []DocID{op.id}
+		step.Affected = 1
+		if !changed {
+			return step, false, nil
+		}
+		next, _, err = db.prepareDocumentLocked(op.table, next, doc, true)
+		if err != nil {
+			return BatchStepResult{}, false, err
 		}
 		table.Records[op.id] = next
 		return step, true, nil

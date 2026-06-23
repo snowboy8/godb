@@ -206,6 +206,14 @@ func (db *DB) UpdateByID(id DocID, set Set) error {
 	return db.defaultTableHandle().UpdateByID(id, set)
 }
 
+func (db *DB) Patch(patch Patch, q query.Query) ([]DocID, error) {
+	return db.defaultTableHandle().Patch(patch, q)
+}
+
+func (db *DB) PatchByID(id DocID, patch Patch) error {
+	return db.defaultTableHandle().PatchByID(id, patch)
+}
+
 func (db *DB) Upsert(doc Document, q query.Query) (DocID, bool, error) {
 	return db.defaultTableHandle().Upsert(doc, q)
 }

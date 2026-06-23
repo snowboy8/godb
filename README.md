@@ -21,6 +21,7 @@
 - 支持表复制、表重命名、数据库统计与快照校验
 - 支持表级 schema 约束、文档校验与可选强制写入校验
 - 支持投影、字段去重、分组与基础聚合
+- 支持路径级 patch、批量局部更新与变更差异报告
 - 提供内存存储和 JSON 文件存储
 - JSON 文件存储支持可配置缩进、目录创建和原子写入策略
 - 提供 `Flush()` 与 `Close()`，支持脏状态落盘
@@ -160,6 +161,20 @@ groups, groupStats, err := users.GroupBy(
 		{Name: "max_age", Op: godb.AggregateMax, Path: "age"},
 	},
 	godb.GroupByOptions{},
+)
+
+err = users.PatchByID(
+	id,
+	godb.NewPatch().
+		Set("profile.city", "Shanghai").
+		Append("tags", "logic").
+		Increment("login_count", 1),
+)
+
+diff := godb.DiffDocuments(
+	godb.Document{"name": "Ada"},
+	godb.Document{"name": "Ada", "active": true},
+	godb.DiffOptions{},
 )
 ```
 
@@ -362,6 +377,53 @@ db, err := godb.Open(store, godb.WithQueryCache(true))
 - `AggregateSum`
 - `AggregateMin`
 - `AggregateMax`
+
+## 路径级 Patch
+
+除了按顶层字段整体覆盖外，也可以对嵌套路径做局部修改：
+
+- `Patch()`
+- `PatchByID()`
+- `NewPatch()`
+
+当前支持的 patch 操作包括：
+
+- `PatchSet`
+- `PatchDelete`
+- `PatchIncrement`
+- `PatchAppend`
+- `PatchMerge`
+
+这组接口适合做用户偏好、局部状态、统计计数器、标签列表等细粒度更新场景。
+
+`Batch` 也支持对应的批量形式：
+
+- `Patch() / PatchIn()`
+- `PatchByID() / PatchByIDIn()`
+
+如果路径中间节点不是对象，或目标字段类型不满足操作要求，会返回 `ErrPathConflict`。
+
+## 差异报告
+
+库内提供了一组偏工程化的 diff 能力，适合做同步前比较、导入前校验、回归检查和迁移结果审阅：
+
+- `DiffDocuments()`
+- `DiffTableSnapshots()`
+- `DiffSnapshots()`
+- `DiffRecord()`
+- `DiffRecordByID()`
+- `DiffTable()`
+- `DiffSnapshot()`
+- `CompareTable()`
+- `Compare()`
+- `FormatSnapshotDiff()`
+
+目前可以输出：
+
+- 文档字段级变化
+- 表级新增 / 删除 / 修改记录
+- 快照级新增 / 删除 / 修改表
+- 文本化变更摘要
 
 ## 错误
 
