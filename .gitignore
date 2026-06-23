@@ -1,0 +1,17 @@
+# local docs not for GitHub
+go-tinydb-spec-zh.md
+NOTICE.md
+
+# local runtime/cache
+.gocache/
+.gotmp/
+.agents/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Go temp outputs
+*.exe
+*.test
+*.out
